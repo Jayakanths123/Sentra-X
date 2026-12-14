@@ -1,0 +1,51 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  ai:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r ai-service/requirements.txt
+      # Runs pytest (incl. window parity, artifact integrity, DLQ/fail-safe,
+      # doc-consistency tests), render_eval --check, artifact SHA-256 verify.
+      # The smoke evaluation requires the CICIDS dataset (data/ is not in
+      # CI); run `PYTHONPATH=ai-service python -m detector.train --smoke`
+      # locally before releases — see docs/evaluation.md release gate.
+      - run: python scripts/verify.py
+      - run: python scripts/evaluate_detection.py --skip-experiments
+      - run: python scripts/render_eval.py --check
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - run: mvn test
+        working-directory: backend
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run lint
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+  containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t aegismesh-backend:test ./backend
+      - run: docker build -t aegismesh-ai:test ./ai-service

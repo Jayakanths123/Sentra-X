@@ -1,0 +1,183 @@
+services:
+  kafka:
+    image: apache/kafka:4.0.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports: ["127.0.0.1:9092:9092"]
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/29092'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    profiles: ["core", "demo", "full"]
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: aegismesh
+      MYSQL_USER: aegismesh
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a strong MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set a strong MYSQL_ROOT_PASSWORD}
+    ports: ["127.0.0.1:3306:3306"]
+    volumes: ["mysql-data:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    profiles: ["core", "demo", "full"]
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    profiles: ["core", "demo", "full"]
+  qdrant:
+    image: qdrant/qdrant:v1.12.6
+    ports: ["127.0.0.1:6333:6333"]
+    volumes: ["qdrant-data:/qdrant/storage"]
+    profiles: ["core", "demo", "full"]
+  grafana:
+    image: grafana/grafana:11.4.0
+    ports: ["127.0.0.1:3000:3000"]
+    volumes:
+      - ./monitoring/grafana/aegismesh-overview.json:/var/lib/grafana/dashboards/aegismesh-overview.json:ro
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    profiles: ["full"]
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    profiles: ["full"]
+  backend:
+    build: ./backend
+    environment:
+      MYSQL_URL: jdbc:mysql://mysql:3306/aegismesh?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      MYSQL_USER: aegismesh
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set a strong MYSQL_PASSWORD}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_ACTION_PROPOSED_TOPIC: actions.proposed
+      KAFKA_ACTION_DECIDED_TOPIC: actions.decided
+      AI_SERVICE_URL: http://ai-service:8000
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random characters}
+      JWT_EXPIRATION_MS: ${JWT_EXPIRATION_MS:-900000}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a strong ADMIN_PASSWORD}
+      ANALYST_USERNAME: ${ANALYST_USERNAME:-analyst}
+      ANALYST_PASSWORD: ${ANALYST_PASSWORD:-}
+      INVESTIGATION_SERVICE_TOKEN: ${INVESTIGATION_SERVICE_TOKEN:?Set a random INVESTIGATION_SERVICE_TOKEN of at least 32 characters}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-10}
+      LOGIN_RATE_WINDOW_MS: ${LOGIN_RATE_WINDOW_MS:-60000}
+      LOGIN_MAX_FAILED_ATTEMPTS: ${LOGIN_MAX_FAILED_ATTEMPTS:-5}
+      LOGIN_LOCKOUT_MS: ${LOGIN_LOCKOUT_MS:-900000}
+      KAFKA_RETRY_BACKOFF_MS: ${KAFKA_RETRY_BACKOFF_MS:-1000}
+      KAFKA_RETRY_ATTEMPTS: ${KAFKA_RETRY_ATTEMPTS:-3}
+    ports: ["127.0.0.1:${BACKEND_PORT:-8080}:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    profiles: ["demo", "full"]
+  ai-service:
+    build: ./ai-service
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-2}
+      LLM_RETRY_BACKOFF_SECONDS: ${LLM_RETRY_BACKOFF_SECONDS:-0.25}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-nvidia/nemotron-3-ultra-550b-a55b:free}
+      OPENROUTER_FALLBACK_MODEL: ${OPENROUTER_FALLBACK_MODEL:-google/gemma-4-31b-it:free}
+      OPENROUTER_FALLBACK_MODELS: "${OPENROUTER_FALLBACK_MODELS:-meta/muse-ember-1.1:free,recursive/flint-v1.1:free,liquid/lfm-3-1.7b:free,google/gemma-4-26b-a4b-it:free}"
+      LLM_FALLBACK_PROVIDERS: ${LLM_FALLBACK_PROVIDERS:-}
+      LLM_FALLBACK_GEMINI_API_KEY: ${LLM_FALLBACK_GEMINI_API_KEY:-}
+      LLM_FALLBACK_GEMINI_BASE_URL: ${LLM_FALLBACK_GEMINI_BASE_URL:-}
+      LLM_FALLBACK_GEMINI_MODEL: ${LLM_FALLBACK_GEMINI_MODEL:-}
+      LLM_FALLBACK_GROQ_API_KEY: ${LLM_FALLBACK_GROQ_API_KEY:-}
+      LLM_FALLBACK_GROQ_BASE_URL: ${LLM_FALLBACK_GROQ_BASE_URL:-}
+      LLM_FALLBACK_GROQ_MODEL: ${LLM_FALLBACK_GROQ_MODEL:-}
+      LLM_FALLBACK_CEREBRAS_API_KEY: ${LLM_FALLBACK_CEREBRAS_API_KEY:-}
+      LLM_FALLBACK_CEREBRAS_BASE_URL: ${LLM_FALLBACK_CEREBRAS_BASE_URL:-}
+      LLM_FALLBACK_CEREBRAS_MODEL: ${LLM_FALLBACK_CEREBRAS_MODEL:-}
+      LLM_FALLBACK_PROVIDER4_API_KEY: ${LLM_FALLBACK_PROVIDER4_API_KEY:-}
+      LLM_FALLBACK_PROVIDER4_BASE_URL: ${LLM_FALLBACK_PROVIDER4_BASE_URL:-}
+      LLM_FALLBACK_PROVIDER4_MODEL: ${LLM_FALLBACK_PROVIDER4_MODEL:-}
+      LLM_FALLBACK_PROVIDER5_API_KEY: ${LLM_FALLBACK_PROVIDER5_API_KEY:-}
+      LLM_FALLBACK_PROVIDER5_BASE_URL: ${LLM_FALLBACK_PROVIDER5_BASE_URL:-}
+      LLM_FALLBACK_PROVIDER5_MODEL: ${LLM_FALLBACK_PROVIDER5_MODEL:-}
+      OPENROUTER_SITE_URL: ${OPENROUTER_SITE_URL:-}
+      OPENROUTER_APP_NAME: ${OPENROUTER_APP_NAME:-SentraX}
+      REDIS_URL: redis://redis:6379/0
+      RAG_QDRANT_URL: http://qdrant:6333
+      RAG_QDRANT_COLLECTION: security_kb
+      RAG_KNOWLEDGE_DIR: /app/data/knowledge
+      BACKEND_API_URL: http://backend:8080
+      INVESTIGATION_SERVICE_TOKEN: ${INVESTIGATION_SERVICE_TOKEN:?Set a random INVESTIGATION_SERVICE_TOKEN of at least 32 characters}
+      INVESTIGATION_KAFKA_ENABLED: "true"
+      AI_KAFKA_RETRY_ATTEMPTS: ${AI_KAFKA_RETRY_ATTEMPTS:-3}
+      AI_KAFKA_RETRY_BACKOFF_SECONDS: ${AI_KAFKA_RETRY_BACKOFF_SECONDS:-1}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_INCIDENT_TOPIC: incidents.created
+      KAFKA_ACTION_PROPOSED_TOPIC: actions.proposed
+      LANGGRAPH_CHECKPOINT_DB: /app/data/state/investigations.sqlite3
+      PROTECTED_ASSETS_PATH: /app/agents/protected_assets.yaml
+    ports: ["127.0.0.1:${AI_SERVICE_PORT:-8000}:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    volumes:
+      - ./models:/models:ro
+      - ./config:/config:ro
+      - ./data/knowledge:/app/data/knowledge:ro
+      - ai-state:/app/data/state
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    profiles: ["demo", "full"]
+volumes:
+  mysql-data:
+  ai-state:
+  qdrant-data:
+  kafka-data:

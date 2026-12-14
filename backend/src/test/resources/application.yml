@@ -1,0 +1,25 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:aegismesh_test;MODE=MySQL;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: test-only-password-placeholder
+    hibernate:
+      ddl-auto: create-drop
+  flyway:
+    enabled: false
+  kafka:
+    listener:
+      auto-startup: false
+
+app:
+  secrets:
+    validate-startup: false
+  auth:
+    password: test-only-password-placeholder
+    service-token: test-only-service-token-placeholder-0123456789
+    analyst-username: analyst
+    analyst-password: test-only-analyst-password-placeholder
+    login-rate-limit: 1000
+  jwt:
+    secret: test-only-jwt-signing-key-placeholder-0123456789abcdef0123456789abcdef

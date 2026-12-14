@@ -1,0 +1,104 @@
+# SentraX
+
+SentraX is an offline-first cybersecurity defence platform for synthetic telemetry, multi-layer detection, incident investigation, and simulated response approval.
+
+## Quick start
+
+```powershell
+python -m pip install -r ai-service/requirements.txt
+python scripts/verify.py
+PYTHONPATH=ai-service python -m simulation.demo
+```
+
+For containers:
+
+```powershell
+Copy-Item .env.example .env
+# Replace all replace-with values; generate JWT_SECRET and
+# INVESTIGATION_SERVICE_TOKEN independently with:
+# python -c "import secrets; print(secrets.token_urlsafe(48))"
+docker compose --profile demo up --build
+```
+
+Compose-published service ports bind to `127.0.0.1` and are not exposed to the LAN.
+Compose waits for MySQL, Redis, Kafka, and the backend health checks before starting dependent services. Kafka clients inside Compose use `kafka:29092`; host clients use `localhost:9092`.
+The AI-service image installs LightGBM's OpenMP runtime and CPU-only PyTorch for embeddings; it does not download CUDA libraries.
+To populate the persistent Qdrant collection on first start, run `docker compose exec ai-service python -m rag.ingest`.
+
+## Local live-data demo (Windows, no Docker)
+
+Run the services with `.\scripts\run_local.ps1` and stop the processes it
+started with `.\scripts\stop_local.ps1`. The local launcher reads `.env` if
+present; existing PowerShell environment variables take precedence. The local
+Spring profile stores data in a file-based H2 database under
+`%LOCALAPPDATA%\SentraX\db` and applies
+Flyway migrations; the bootstrap admin and analyst users are inserted only
+when absent. Set `ADMIN_PASSWORD` and `ANALYST_PASSWORD` in the environment
+before starting; the launcher refuses to start if either is missing and has
+no built-in password defaults.
+
+The local launcher enables the Kafka investigation consumer and starts local
+Qdrant from `%LOCALAPPDATA%\SentraX\tools\qdrant` when it is not already
+healthy (override with `AEGISMESH_QDRANT_HOME` or configure a remote
+`RAG_QDRANT_URL`). It requires an explicitly configured real LLM provider and
+refuses to start with the mock provider. To use OpenRouter, set
+`LLM_PROVIDER=openrouter` and `OPENROUTER_API_KEY`; the default main model is
+`nvidia/nemotron-3-ultra-550b-a55b:free`. The explicit fallback is
+`google/gemma-4-31b-it:free` (override with `OPENROUTER_MODEL` and
+`OPENROUTER_FALLBACK_MODEL`); `OPENROUTER_FALLBACK_MODELS` adds up to four more
+explicit model choices. A free-model daily-quota response stops OpenRouter
+model retries because the quota is shared across its free models. To continue
+through independent providers, set `LLM_FALLBACK_PROVIDERS` to an ordered list
+of aliases and configure each alias's `LLM_FALLBACK_<ALIAS>_API_KEY` and
+`LLM_FALLBACK_<ALIAS>_MODEL`; built-in OpenAI-compatible endpoints are
+available for `gemini`, `groq`, and `cerebras`, and custom aliases also require
+`LLM_FALLBACK_<ALIAS>_BASE_URL`. The app only uses these providers when
+explicitly configured. Each configured endpoint receives incident and log
+content; use only providers approved for that data. Free-tier limits and model
+availability are set by each provider and can change. `openrouter/free` is not
+used. Keep provider keys in local environment variables or `.env`, never in
+source control. The Models page shows the active detector
+artifact and whether its evaluation metrics match that artifact. The AI
+service container mounts `models/` and `config/` read-only so detector
+metadata and ATT&CK rule coverage are available without training inside the
+container.
+
+The replay producer streams CICIDS flows to Kafka at 20 events/second, uses a
+deterministic 30% attack-label sample without publishing labels, and preserves
+capture order. For a detector-free fallback scenario, run
+`python scripts/demo_attack.py` while Kafka is available.
+
+Train on supplied CICIDS CSV files:
+
+```powershell
+python -m pip install -r ai-service/requirements.txt
+$env:PYTHONPATH = "ai-service"
+python -m detector.train --smoke
+python -m detector.train
+```
+
+The smoke run validates the pipeline on a deterministic 2% sample. The full nested leave-one-day-out evaluation caches cleaned data, resumes completed outer days by default, and writes per-day checkpoints under `results/` and final metrics to `models/metrics.json`. Use `--days Wednesday Friday` to select days or `--force` to rerun them. Cross-day results are reported per day; incomplete runs are not averaged.
+Headline result (TrafficLabelling, 50k/100k caps, past-only 60-second per-source window features shared between training and `detector_service.py`): controlled ablation gives 62.61% mean cross-day recall at 0.22% FPR with window features vs 26.90% / 4.39% without; a ratios-only variant bounds the absolute-count shortcut at 55.85% recall. Flow rules are calibrated to ≤1% training-fold FPR and hybrid-OR is excluded from the headline (7.68% mean FPR); unseen families route to `UNKNOWN_ANOMALY` via a leave-one-family-out calibrated confidence threshold. Details in [docs/evaluation.md](docs/evaluation.md).
+Evaluation reports keep three questions separate ([full results](docs/evaluation.md)): A1 is seen-family cross-day detection (Wednesday-to-Friday and Friday-to-Wednesday), A2 measures cross-day detection and `UNKNOWN_ANOMALY` routing for families absent from training, and B is burst-grouped within-day detection with a five-minute time gap, explicitly labeled “in-distribution detection, not cross-day generalisation.” B is not evidence of cross-day generalization, and A1/A2 results are not pooled with it.
+The running API supports `POST /predict` with a JSON event whose `features` object contains CICIDS column names and numeric values; incomplete feature vectors are rejected.
+
+## Safety
+
+All response actions are simulated. The platform has no real firewall, host isolation, or shell execution adapter.
+
+## Demo API
+
+With the AI service running:
+
+- `GET /health`
+- `POST /investigate?threat_class=brute_force&seed=42`
+- `GET /metrics`
+
+## Security considerations
+
+- **Secrets and service identity:** Docker Compose requires unique random values for `JWT_SECRET` and `INVESTIGATION_SERVICE_TOKEN`, plus non-default database and administrator passwords. Keep `.env` out of source control. The backend and AI service both reject service tokens shorter than 32 characters and compare them without timing-sensitive string equality.
+- **Authentication:** Access tokens expire after 15 minutes by default; no refresh-token endpoint is provided. The backend checks that each token still matches an enabled account and its current role, so disabling or changing a role revokes the existing token. Login uses a per-IP rolling rate limit and persisted account lockout after repeated failures. The per-IP limiter is process-local, so deployments with multiple backend replicas should add a shared limiter before scaling out.
+- **Input and browser protections:** Backend mutation DTOs are validated, user-management endpoints require the ADMIN role, and Spring Security sets CSP, HSTS, and frame/content protections. `/actuator/health` is public for probes; other API routes require a role or the service token.
+- **Prompt injection:** Logs and alert fields are passed to the model as delimited untrusted data. Model responses are schema-validated, and MITRE IDs must match retrieved knowledge-base candidates. These controls reduce prompt-injection risk but do not make model output trusted.
+- **Response safety:** Proposed response types are restricted to the configured whitelist; private/internal and configured protected assets are refused. Actions remain simulated only. A human analyst or administrator must approve/reject each proposal, and decisions are audited before the investigation resumes.
+- **Availability:** Provider failures are retried with bounded timeouts. Exhausted investigation requests leave the incident OPEN with `analysisPending=true`; authorized analysts can retry from the incident detail page. Kafka listeners retry a bounded number of times, then publish poison or exhausted messages to the corresponding `.dlq` topic; monitor those topics and alert on growth.
